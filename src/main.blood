@@ -20,15 +20,16 @@ priv fn has_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("CageMCP v0.1.0 — Capability-Verified MCP Tool Firewall & Secret Redactor (Native Blood)")?
+    print_line("CageMCP v0.2.0 — Capability-Verified MCP Tool Firewall & Secret Redactor (Native Blood)")?
     print_line("")?
     print_line("Usage: cagemcp <command> [options]")?
     print_line("")?
     print_line("Commands:")?
-    print_line("  serve [--port 8793] [--root DIR]... [--allow-tool T]... [--deny-tool T]... [--max-calls N]")?
+    print_line("  serve [--port 8793] [--root DIR]... [--upstream URL] [--audit-log FILE.b3log] [--allow-tool T]... [--deny-tool T]... [--max-calls N]")?
     print_line("  redact [--text TEXT | <file>] [--json]")?
     print_line("  check-path <root> <candidate>")?
     print_line("  check-call --tool <name> --args <json> [--root DIR]...")?
+    print_line("  verify-log <file.b3log>")?
     print_line("  bench [--json]")?
     print_line("  version")?
 }
@@ -71,7 +72,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"engine\":\"cagemcp\",\"version\":\"0.1.0\",\"redact_bytes\":")
+        out.push_str("{\"engine\":\"cagemcp\",\"version\":\"0.2.0\",\"redact_bytes\":")
         out.push_u64(total_bytes)
         out.push_str(",\"redact_hits\":")
         out.push_u64(total_redactions)
@@ -90,7 +91,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("CageMCP v0.1.0 (Blood Native) -- Capability-Verified MCP Tool Firewall")?
+    print_line("CageMCP v0.2.0 (Blood Native) -- Capability-Verified MCP Tool Firewall")?
     print_line("======================================================================")?
     print_line("  Secret Redactor : ${total_bytes} bytes scanned, ${total_redactions} secrets deterministically redacted (O(N), 0 regex)")?
     print_line("  Path Jail Check : ${pj_iters} checks (${blocked} traversal escapes blocked)")?
@@ -110,7 +111,7 @@ pub fn main() -> u8 {
                 print_usage()?
             } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
                 let abi = cagemcp.ffi.cagemcp_version_abi()
-                print_line("cagemcp 0.1.0 (abi=${abi}, Blood native capability firewall)")?
+                print_line("cagemcp 0.2.0 (abi=${abi}, Blood native capability firewall)")?
             } else if cmd == "redact" {
                 let inline_text: Option<str> = .None
                 let file_path: Option<str> = .None
@@ -202,12 +203,39 @@ pub fn main() -> u8 {
                     print_line(resp.body)?
                     if resp.status != 200 { exit_code = 1 }
                 }
+            } else if cmd == "verify-log" {
+                if args.len() < 2 {
+                    print_line("Usage: cagemcp verify-log <file.b3log>")?
+                    exit_code = 2
+                } else {
+                    let path = args[1]
+                    match cagemcp.audit.load_audit_log_file(path) {
+                        .Some(log) => {
+                            let ver = cagemcp.audit.verify_audit_chain(log.entries)
+                            if ver.valid {
+                                print_line("VALID: ${ver.entries_checked} BLAKE3-256 chained audit entries verified (head=${log.head_hash})")?
+                            } else {
+                                match ver.broken_at_seq {
+                                    .Some(seq) => print_line("TAMPERED: BLAKE3 chain broken at seq=${seq} in `${path}`")?
+                                    .None => print_line("TAMPERED: BLAKE3 chain invalid in `${path}`")?
+                                }
+                                exit_code = 1
+                            }
+                        }
+                        .None => {
+                            print_line("ERROR: unable to read or parse `.b3log` file `${path}`")?
+                            exit_code = 1
+                        }
+                    }
+                }
             } else if cmd == "serve" {
                 let port: u16 = 8793
                 let roots: Vec<str> = []
                 let allowed_tools: Vec<str> = []
                 let denied_tools: Vec<str> = []
                 let max_calls: u64 = 200
+                let upstream: Option<cagemcp.gateway.UpstreamMcpConfig> = .None
+                let audit_path: Option<str> = .None
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
@@ -215,6 +243,12 @@ pub fn main() -> u8 {
                         i += 2
                     } else if args[i] == "--root" && i + 1 < args.len() {
                         roots.push(args[i + 1].clone())
+                        i += 2
+                    } else if args[i] == "--upstream" && i + 1 < args.len() {
+                        upstream = cagemcp.gateway.parse_upstream_url(args[i + 1])
+                        i += 2
+                    } else if args[i] == "--audit-log" && i + 1 < args.len() {
+                        audit_path = .Some(args[i + 1].clone())
                         i += 2
                     } else if args[i] == "--allow-tool" && i + 1 < args.len() {
                         allowed_tools.push(args[i + 1].clone())
@@ -236,7 +270,7 @@ pub fn main() -> u8 {
                     max_calls_per_session: max_calls
                 }
                 let gw = cagemcp.gateway.FirewallGateway.new(move pol)
-                cagemcp.gateway.serve_http(mut gw, port)?
+                cagemcp.gateway.serve_http(mut gw, port, upstream, audit_path)?
             } else {
                 run_bench(as_json)?
             }

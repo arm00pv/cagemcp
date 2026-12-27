@@ -1,10 +1,15 @@
-# CageMCP (`v0.1.0`) — Capability-Verified MCP Tool Firewall & Secret Redactor
+# CageMCP (`v0.2.0`) — Capability-Verified MCP Tool Firewall & Secret Redactor
 
 **100% Native [Blood](https://blood-lang.org/) (`v0.0.24`)** • **Zero Runtime Dependencies** • **Zero `std.Unsafe`** • **Zero Lint Findings** • **Formally Verified (`pkg/verify`, 400 adversarial trials)**
 
 CageMCP is the security pillar of the native Blood AI Agent stack alongside **[ZapD](https://github.com/arm00pv/zapd)** (Block-Parallel Speculative Decoder & Auto-Healing Proxy) and **[VaultIR](https://github.com/arm00pv/vaultir)** (Hybrid Vector + BM25 + Episodic Memory Engine).
 
-It compiles into a single **~650 KiB native executable (`cagemcp`)** and **~150 KiB C-ABI shared library (`cagemcp.dll` / `libcagemcp.so` / `libcagemcp.dylib`)** that guards AI agent tool calls in sub-millisecond time.
+It compiles into a single **~680 KiB native executable (`cagemcp`)**, **~150 KiB C-ABI shared library (`cagemcp.dll` / `libcagemcp.so` / `libcagemcp.dylib`)**, and ships with a zero-dependency `pip`-installable Python SDK (`import cagemcp`).
+
+## What's New in `v0.2.0`
+- **Upstream MCP HTTP Forwarding (`--upstream URL`):** Evaluates MCP `tools/call` requests first, blocks violations with JSON-RPC `-32003`, forwards allowed calls over native Blood TCP, and automatically scrubs secrets & flags prompt injections in upstream responses.
+- **Persistent BLAKE3-256 `.b3log` Audit Chain (`--audit-log FILE.b3log` & `cagemcp verify-log`):** Persists every cryptographic audit link to disk, reloads and verifies on startup, and pinpoints single-bit tampering from CLI.
+- **Python SDK (`pip install -e .`):** Zero-dependency `ctypes` bindings to `cagemcp.dll` + `CageClient` HTTP/MCP client.
 
 ## Core Capabilities
 

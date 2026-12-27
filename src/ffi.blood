@@ -4,7 +4,7 @@ namespace cagemcp.ffi
 
 @export("cagemcp_version_abi")
 pub fn cagemcp_version_abi() -> u32 {
-    100
+    200
 }
 
 @export("cagemcp_redact_secrets")

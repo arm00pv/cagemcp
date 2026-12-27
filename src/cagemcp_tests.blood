@@ -118,7 +118,7 @@ test "gateway: HTTP & MCP JSON-RPC 2.0 firewall end-to-end with BLAKE3 audit cha
 }
 
 test "ffi: zero-Unsafe C-ABI exports match core policy and redactor" {
-    assert cagemcp.ffi.cagemcp_version_abi() == 100
+    assert cagemcp.ffi.cagemcp_version_abi() == 200
     assert cagemcp.ffi.cagemcp_path_is_jailed(b"C:/work", b"a/b.txt") == 1
     assert cagemcp.ffi.cagemcp_path_is_jailed(b"C:/work", b"../secret") == 0
     assert cagemcp.ffi.cagemcp_path_is_sensitive(b".env") == 1
@@ -130,6 +130,25 @@ test "ffi: zero-Unsafe C-ABI exports match core policy and redactor" {
     let sb = std.bytes.Bytes.with_capacity(written)
     for i in 0..written { sb.push_byte(out[i]) }
     assert (sb.to_str() ?? "").contains("[REDACTED:AWS_ACCESS_KEY]")
+}
+
+test "audit: .b3log JSONL serialization round-trip and upstream URL parsing" {
+    let log = cagemcp.audit.AuditLog.new()
+    let _ = log.record(cagemcp.audit.AuditRecordInput {
+        tool_name: "read_file", verdict: "ALLOW", rule: "policy_pass", args_json: "{\"path\":\"src/main.blood\"}"
+    })
+    let _ = log.record(cagemcp.audit.AuditRecordInput {
+        tool_name: "run_command", verdict: "DENY", rule: "shell_injection", args_json: "{\"cmd\":\"rm -rf /\"}"
+    })
+    let jsonl = cagemcp.audit.serialize_audit_log(log)
+    let Some(restored) = cagemcp.audit.parse_audit_log_jsonl(jsonl) else { assert false; return }
+    assert restored.entries.len() == 2
+    assert restored.head_hash == log.head_hash
+    let ver = cagemcp.audit.verify_audit_chain(restored.entries)
+    assert ver.valid && ver.entries_checked == 2
+
+    let Some(up) = cagemcp.gateway.parse_upstream_url("http://127.0.0.1:8792/v1/mcp") else { assert false; return }
+    assert up.port == 8792 && up.path == "/v1/mcp"
 }
 
 // =========================================================================

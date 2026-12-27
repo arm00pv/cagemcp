@@ -26,6 +26,7 @@ jobs:
           blood build cagemcp.cli.main -o dist/cagemcp
           blood build cagemcp --emit cdylib --emit-header dist/cagemcp.h -o dist/libcagemcp.so
           ./dist/cagemcp bench --json
+          python3 python/test_cagemcp_sdk.py
 
   blood-macos:
     name: Blood Native (macOS arm64)
@@ -47,6 +48,7 @@ jobs:
           blood build cagemcp.cli.main -o dist/cagemcp
           blood build cagemcp --emit cdylib --emit-header dist/cagemcp.h -o dist/libcagemcp.dylib
           ./dist/cagemcp bench --json
+          python3 python/test_cagemcp_sdk.py
 
   blood-windows:
     name: Blood Native (Windows x86-64)
@@ -71,3 +73,4 @@ jobs:
           blood build cagemcp.cli.main -o dist\cagemcp.exe
           blood build cagemcp --emit cdylib --emit-header dist\cagemcp.h -o dist\cagemcp.dll
           .\dist\cagemcp.exe bench --json
+          python python\test_cagemcp_sdk.py

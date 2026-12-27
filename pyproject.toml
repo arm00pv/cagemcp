@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cagemcp"
+version = "0.2.0"
+description = "Native Blood Capability-Verified MCP Tool Firewall, Zero-Regex Secret Redactor & BLAKE3 Audit Proxy"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "arm00pv" }]
+keywords = ["mcp", "security", "firewall", "ai-agents", "secret-redaction", "blake3", "blood-lang"]
+
+[tool.setuptools.packages.find]
+where = ["python"]

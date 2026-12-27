@@ -125,6 +125,90 @@ pub fn verify_audit_chain(entries: [AuditEntry]) -> AuditVerifyResult {
     AuditVerifyResult { valid: true, entries_checked: entries.len(), broken_at_seq: .None }
 }
 
+pub fn AuditEntry.to_jsonl(e: AuditEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"seq\":")
+    out.push_u64(e.seq)
+    out.push_str(",\"tool\":")
+    cagemcp.redact.push_json_str(mut out, e.tool_name)
+    out.push_str(",\"verdict\":")
+    cagemcp.redact.push_json_str(mut out, e.verdict)
+    out.push_str(",\"rule\":")
+    cagemcp.redact.push_json_str(mut out, e.rule)
+    out.push_str(",\"args_hash\":")
+    cagemcp.redact.push_json_str(mut out, e.args_hash)
+    out.push_str(",\"prev_hash\":")
+    cagemcp.redact.push_json_str(mut out, e.prev_hash)
+    out.push_str(",\"entry_hash\":")
+    cagemcp.redact.push_json_str(mut out, e.entry_hash)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Serialize the complete BLAKE3-256 hash-chained audit log as `.b3log` JSONL.
+pub fn serialize_audit_log(log: AuditLog) -> str {
+    let out = std.bytes.Bytes.with_capacity(log.entries.len() * 280 + 16)
+    for i in 0..log.entries.len() {
+        out.push_str(log.entries[i].to_jsonl())
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse a `.b3log` JSONL audit log back into an `AuditLog` (call `verify_audit_chain` to validate integrity).
+pub fn parse_audit_log_jsonl(jsonl: str) -> Option<AuditLog> {
+    let lines = jsonl.lines()
+    let entries: Vec<AuditEntry> = Vec.with_capacity(lines.len())
+    let head = genesis_hash()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() { continue }
+        let cur = std.json.Cursor.new(ln)
+        let entry_opt: Option<AuditEntry> = try {
+            let seq = cur.u64_or("seq", 0)?
+            let tool_name = cur.str_or("tool", "")?
+            let verdict = cur.str_or("verdict", "")?
+            let rule = cur.str_or("rule", "")?
+            let args_hash = cur.str_or("args_hash", "")?
+            let prev_hash = cur.str_or("prev_hash", "")?
+            let entry_hash = cur.str_or("entry_hash", "")?
+            Option<AuditEntry>.Some(AuditEntry {
+                seq
+                tool_name
+                verdict
+                rule
+                args_hash
+                prev_hash
+                entry_hash
+            })
+        } catch {
+            std.json.Bad { .. } => Option<AuditEntry>.None
+        }
+        let Some(e) = entry_opt else { return .None }
+        head = e.entry_hash.clone()
+        entries.push(e)
+    }
+    .Some(AuditLog { entries, head_hash: head })
+}
+
+/// Persist the tamper-evident BLAKE3 audit log to disk as `.b3log`.
+pub fn save_audit_log_file(log: AuditLog, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = serialize_audit_log(log)
+    let raw = std.bytes.of_str(text)
+    let vec_bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    let v = raw.view_of()
+    for i in 0..v.len() { vec_bytes.push(v[i]) }
+    std.sys.Fs.write(path, vec_bytes)?
+    raw.len()
+}
+
+/// Load a persisted `.b3log` audit log from disk.
+pub fn load_audit_log_file(path: str) -> Option<AuditLog> needs { std.sys.Fs } {
+    let content_opt: Option<str> = (try std.sys.Fs.read_text(path)).ok()
+    let Some(content) = content_opt else { return .None }
+    parse_audit_log_jsonl(content)
+}
+
 pub fn AuditLog.to_json(log: AuditLog) -> str {
     let ver = verify_audit_chain(log.entries)
     let out = std.bytes.Bytes.with_capacity(256 + log.entries.len() * 160)

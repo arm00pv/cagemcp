@@ -1,4 +1,8 @@
 dist/
+*.b3log
+*.egg-info/
+__pycache__/
+*.pyc
 .blood/
 __pycache__/
 *.pyc
