@@ -1,0 +1,252 @@
+namespace cagemcp.cli
+
+// Native Blood CLI for CageMCP v0.1.0 (`cagemcp.exe` / `cagemcp`):
+//   cagemcp serve [--port 8793] [--root DIR]... [--allow-tool NAME]... [--deny-tool NAME]... [--max-calls N]
+//   cagemcp redact [--text TEXT | <file>] [--json]
+//   cagemcp check-path <root> <candidate>
+//   cagemcp check-call --tool NAME --args JSON [--root DIR]...
+//   cagemcp bench [--json]
+//   cagemcp version | help
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${s}\n")?
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("CageMCP v0.1.0 — Capability-Verified MCP Tool Firewall & Secret Redactor (Native Blood)")?
+    print_line("")?
+    print_line("Usage: cagemcp <command> [options]")?
+    print_line("")?
+    print_line("Commands:")?
+    print_line("  serve [--port 8793] [--root DIR]... [--allow-tool T]... [--deny-tool T]... [--max-calls N]")?
+    print_line("  redact [--text TEXT | <file>] [--json]")?
+    print_line("  check-path <root> <candidate>")?
+    print_line("  check-call --tool <name> --args <json> [--root DIR]...")?
+    print_line("  bench [--json]")?
+    print_line("  version")?
+}
+
+priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // 1. Zero-Regex Secret Redaction Benchmark
+    let sample = "INFO api_call auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_abcdef12345 key=sk-proj-1234567890abcdefghij gh=ghp_1234567890abcdef1234567890abcdef aws=AKIAIOSFODNN7EXAMPLE ssn=123-45-6789\n"
+    let big = std.bytes.Bytes.with_capacity(sample.len() * 200)
+    for _ in 0..200 { big.push_str(sample) }
+    let payload = big.to_str() ?? sample
+    let total_bytes = payload.len() * 10
+    let total_redactions: u64 = 0
+    for _ in 0..10 {
+        let rep = cagemcp.redact.redact_secrets(payload)
+        total_redactions += rep.redaction_count
+    }
+
+    // 2. Path Jail Benchmark
+    let pj_iters: u64 = 5000
+    let blocked: u64 = 0
+    for i in 0..pj_iters {
+        let cand = if i % 2 == 0 { "src/main.blood" } else { "../../etc/passwd" }
+        if !cagemcp.policy.path_is_jailed("C:/workspace/project", cand) {
+            blocked += 1
+        }
+    }
+
+    // 3. BLAKE3 Hash-Chained Audit Log Benchmark
+    let log = cagemcp.audit.AuditLog.new()
+    let chain_n: u64 = 500
+    for i in 0..chain_n {
+        let _ = log.record(cagemcp.audit.AuditRecordInput {
+            tool_name: "read_file"
+            verdict: if i % 5 == 0 { "DENY" } else { "ALLOW" }
+            rule: if i % 5 == 0 { "path_jail_escape" } else { "policy_pass" }
+            args_json: "{\"seq\":${i}}"
+        })
+    }
+    let ver = cagemcp.audit.verify_audit_chain(log.entries)
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"engine\":\"cagemcp\",\"version\":\"0.1.0\",\"redact_bytes\":")
+        out.push_u64(total_bytes)
+        out.push_str(",\"redact_hits\":")
+        out.push_u64(total_redactions)
+        out.push_str(",\"path_jail_ops\":")
+        out.push_u64(pj_iters)
+        out.push_str(",\"path_jail_blocked\":")
+        out.push_u64(blocked)
+        out.push_str(",\"audit_chain_entries\":")
+        out.push_u64(chain_n)
+        out.push_str(",\"audit_chain_valid\":")
+        if ver.valid { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"head_hash\":")
+        cagemcp.redact.push_json_str(mut out, log.head_hash)
+        out.push_byte('}')
+        print_line(out.to_str() ?? "{}")?
+        return
+    }
+
+    print_line("CageMCP v0.1.0 (Blood Native) -- Capability-Verified MCP Tool Firewall")?
+    print_line("======================================================================")?
+    print_line("  Secret Redactor : ${total_bytes} bytes scanned, ${total_redactions} secrets deterministically redacted (O(N), 0 regex)")?
+    print_line("  Path Jail Check : ${pj_iters} checks (${blocked} traversal escapes blocked)")?
+    print_line("  BLAKE3 AuditLog : ${chain_n} chained entries sealed & verified (valid=${ver.valid})")?
+    print_line("  Audit Head Hash : ${log.head_hash}")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
+        let as_json = has_flag(args, "--json")
+        let exit_code: u8 = 0
+
+        let res = try {
+            if cmd == "help" || cmd == "--help" || cmd == "-h" {
+                print_usage()?
+            } else if cmd == "version" || cmd == "--version" || cmd == "-v" {
+                let abi = cagemcp.ffi.cagemcp_version_abi()
+                print_line("cagemcp 0.1.0 (abi=${abi}, Blood native capability firewall)")?
+            } else if cmd == "redact" {
+                let inline_text: Option<str> = .None
+                let file_path: Option<str> = .None
+                let i: u64 = 1
+                while i < args.len() {
+                    let a = args[i]
+                    if a == "--json" {
+                        i += 1
+                    } else if a == "--text" && i + 1 < args.len() {
+                        inline_text = .Some(args[i + 1].clone())
+                        i += 2
+                    } else {
+                        file_path = .Some(a.clone())
+                        i += 1
+                    }
+                }
+                let content_opt: Option<str> = match inline_text {
+                    .Some(t) => .Some(t)
+                    .None => match file_path {
+                        .Some(p) => (try std.sys.Fs.read_text(p)).ok()
+                        .None => .None
+                    }
+                }
+                match content_opt {
+                    .Some(txt) => {
+                        let rep = cagemcp.redact.redact_secrets(txt)
+                        if as_json {
+                            print_line(rep.to_json())?
+                        } else {
+                            print_line(rep.redacted_text)?
+                        }
+                    }
+                    .None => {
+                        print_line("Usage: cagemcp redact [--text TEXT | <file>] [--json]")?
+                        exit_code = 1
+                    }
+                }
+            } else if cmd == "check-path" {
+                if args.len() < 3 {
+                    print_line("Usage: cagemcp check-path <root> <candidate>")?
+                    exit_code = 2
+                } else {
+                    let root = args[1]
+                    let cand = args[2]
+                    let jailed = cagemcp.policy.path_is_jailed(root, cand)
+                    let sens = cagemcp.policy.path_is_sensitive(cand)
+                    if jailed && !sens {
+                        print_line("ALLOWED: `${cand}` is jailed inside `${root}`")?
+                    } else if sens {
+                        print_line("DENIED [sensitive_file]: `${cand}` matches protected secret/credential path")?
+                        exit_code = 1
+                    } else {
+                        print_line("DENIED [path_jail_escape]: `${cand}` escapes root `${root}`")?
+                        exit_code = 1
+                    }
+                }
+            } else if cmd == "check-call" {
+                let tool = ""
+                let args_json = "{}"
+                let roots: Vec<str> = []
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--tool" && i + 1 < args.len() {
+                        tool = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--args" && i + 1 < args.len() {
+                        args_json = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--root" && i + 1 < args.len() {
+                        roots.push(args[i + 1].clone())
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if tool.is_empty() {
+                    print_line("Usage: cagemcp check-call --tool <name> --args <json> [--root DIR]...")?
+                    exit_code = 2
+                } else {
+                    let pol = cagemcp.policy.CapabilityPolicy { allowed_roots: roots }
+                    let gw = cagemcp.gateway.FirewallGateway.new(move pol)
+                    let body_out = std.bytes.Bytes.with_capacity(tool.len() + args_json.len() + 48)
+                    body_out.push_str("{\"tool\":")
+                    cagemcp.redact.push_json_str(mut body_out, tool)
+                    body_out.push_str(",\"arguments\":")
+                    body_out.push_str(args_json)
+                    body_out.push_byte('}')
+                    let resp = cagemcp.gateway.handle_request(mut gw, "POST", "/v1/check_call", body_out.to_str() ?? "{}")
+                    print_line(resp.body)?
+                    if resp.status != 200 { exit_code = 1 }
+                }
+            } else if cmd == "serve" {
+                let port: u16 = 8793
+                let roots: Vec<str> = []
+                let allowed_tools: Vec<str> = []
+                let denied_tools: Vec<str> = []
+                let max_calls: u64 = 200
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--port" && i + 1 < args.len() {
+                        port = (std.num.parse_u64(args[i + 1]) ?? 8793).to_u16()
+                        i += 2
+                    } else if args[i] == "--root" && i + 1 < args.len() {
+                        roots.push(args[i + 1].clone())
+                        i += 2
+                    } else if args[i] == "--allow-tool" && i + 1 < args.len() {
+                        allowed_tools.push(args[i + 1].clone())
+                        i += 2
+                    } else if args[i] == "--deny-tool" && i + 1 < args.len() {
+                        denied_tools.push(args[i + 1].clone())
+                        i += 2
+                    } else if args[i] == "--max-calls" && i + 1 < args.len() {
+                        max_calls = std.num.parse_u64(args[i + 1]) ?? 200
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                let pol = cagemcp.policy.CapabilityPolicy {
+                    allowed_tools
+                    denied_tools
+                    allowed_roots: roots
+                    max_calls_per_session: max_calls
+                }
+                let gw = cagemcp.gateway.FirewallGateway.new(move pol)
+                cagemcp.gateway.serve_http(mut gw, port)?
+            } else {
+                run_bench(as_json)?
+            }
+        } catch {
+            _e => {
+                std.sys.Stdio.eprintln("cagemcp error")
+                return 1
+            }
+        }
+        let _ = res
+        exit_code
+    }
+}

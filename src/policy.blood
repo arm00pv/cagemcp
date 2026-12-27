@@ -1,0 +1,289 @@
+namespace cagemcp.policy
+
+// Capability-Verified MCP Tool Policy Firewall, Filesystem Path Jail & Shell Injection Guard.
+// Enforces deny-first tool allowlists, strict path-jail confinement (blocking `..` traversal,
+// `.env`, `.ssh`, private keys, and system files), shell command metacharacter blocking,
+// and deterministic per-session rate/circuit-breaker budgets!
+
+@derive(Eq, Show)
+pub struct CapabilityPolicy {
+    /// If non-empty, ONLY tools in this list may run.
+    pub allowed_tools: Vec<str> = []
+    /// Tools explicitly blocked (always takes precedence over `allowed_tools`).
+    pub denied_tools: Vec<str> = []
+    /// Allowed workspace root directories for any file path arguments.
+    pub allowed_roots: Vec<str> = []
+    /// Block reading/writing sensitive files (`.env`, `id_rsa`, `credentials.json`, `.ssh`, `/etc/shadow`).
+    pub protect_sensitive_files: bool = true
+    /// Block dangerous shell metacharacters / destructive commands inside command arguments.
+    pub block_shell_injection: bool = true
+    /// Hard ceiling on MCP tool calls per session (circuit breaker).
+    pub max_calls_per_session: u64 = 200
+    /// Automatically redact leaked secrets/PII from tool outputs before returning to the LLM.
+    pub redact_outputs: bool = true
+    /// Flag or quarantine indirect prompt-injection payloads inside tool outputs.
+    pub block_prompt_injection: bool = true
+}
+
+@derive(Eq, Show)
+pub enum PolicyVerdict {
+    Allow
+    Deny { rule: str, reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PolicyState {
+    pub calls_evaluated: u64 = 0
+    pub calls_allowed: u64 = 0
+    pub calls_denied: u64 = 0
+    pub outputs_redacted: u64 = 0
+    pub injections_blocked: u64 = 0
+}
+
+pub fn PolicyState.new() -> PolicyState {
+    PolicyState {
+        calls_evaluated: 0
+        calls_allowed: 0
+        calls_denied: 0
+        outputs_redacted: 0
+        injections_blocked: 0
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let v = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() {
+        let b = v[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Normalize a path string into forward-slash canonical segments, rejecting any `..` escape above root!
+/// Returns `.None` if the path attempts to traverse above root or contains NUL bytes.
+pub fn normalize_safe_segments(raw_path: str) -> Option<Vec<str>> {
+    let raw = std.bytes.of_str(raw_path)
+    let v = raw.view_of()
+    for i in 0..v.len() {
+        if v[i] == 0 { return .None }
+    }
+    let unified = raw_path.replace("\\", "/")
+    let parts = unified.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if stack.is_empty() {
+                return .None
+            }
+            if (try stack.pop()).is_err() { return .None }
+        } else {
+            stack.push(ascii_lower(seg))
+        }
+    }
+    .Some(stack)
+}
+
+/// Strictly verify that `candidate` lies strictly inside `root` with ZERO `..` escape or UNC bypass!
+/// Formally proven via `pkg/verify` never to allow parent-directory escapes!
+pub fn path_is_jailed(root: str, candidate: str) -> bool {
+    if candidate.trim().is_empty() || root.trim().is_empty() {
+        return false
+    }
+    // Reject UNC network shares (`\\server\share`) and Windows extended-length bypass prefixes (`\\?\`)
+    if candidate.starts_with("\\\\") || candidate.starts_with("//") {
+        return false
+    }
+    let Some(root_segs) = normalize_safe_segments(root) else { return false }
+    if root_segs.is_empty() { return false }
+
+    // Relative candidate is resolved against root (still rejecting any `..` escape above root)
+    let is_abs = candidate.starts_with("/")
+        || (candidate.len() >= 2 && std.bytes.of_str(candidate).view_of()[1] == ':')
+
+    let resolved: Vec<str> = if is_abs {
+        let Some(c_segs) = normalize_safe_segments(candidate) else { return false }
+        c_segs
+    } else {
+        let joined = "${root}/${candidate}"
+        let Some(j_segs) = normalize_safe_segments(joined) else { return false }
+        j_segs
+    }
+
+    if resolved.len() < root_segs.len() {
+        return false
+    }
+    for i in 0..root_segs.len() {
+        if resolved[i] != root_segs[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Detect sensitive credential/secret file paths (`.env`, `.ssh`, `id_rsa`, `credentials.json`, etc.).
+pub fn path_is_sensitive(path: str) -> bool {
+    let lower = ascii_lower(path.replace("\\", "/"))
+    let sensitive: Vec<str> = [
+        "/.env",
+        ".env.local",
+        ".env.production",
+        "/.ssh/",
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        "secrets.json",
+        ".aws/credentials",
+        ".npmrc",
+        ".pypirc",
+        "/etc/shadow",
+        "/etc/passwd",
+        "sam.hiv",
+    ]
+    if lower == ".env" || lower.ends_with("/.env") { return true }
+    for i in 0..sensitive.len() {
+        if lower.contains(sensitive[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect shell command injection metacharacters or destructive shell payloads.
+pub fn command_is_dangerous(cmd: str) -> Option<str> {
+    let lower = ascii_lower(cmd)
+    let bad_patterns: Vec<str> = [
+        "&&",
+        "||",
+        ";",
+        "$(",
+        "`",
+        "| sh",
+        "| bash",
+        "| iex",
+        "rm -rf",
+        "del /f",
+        "remove-item -recurse",
+        "invoke-expression",
+        "format-volume",
+        "mkfs.",
+        "dd if=",
+        "chmod 777",
+    ]
+    for i in 0..bad_patterns.len() {
+        if lower.contains(bad_patterns[i]) {
+            return .Some(bad_patterns[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn list_contains(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Evaluate an MCP tool call `(tool_name, args_json)` against `CapabilityPolicy` and update `PolicyState`.
+pub fn evaluate_tool_call(
+    mut st: PolicyState,
+    policy: CapabilityPolicy,
+    tool_name: str,
+    args_json: str,
+) -> PolicyVerdict {
+    st.calls_evaluated += 1
+
+    // 1. Session circuit breaker
+    if policy.max_calls_per_session > 0 && st.calls_evaluated > policy.max_calls_per_session {
+        st.calls_denied += 1
+        return .Deny { rule: "circuit_breaker", reason: "Session tool-call budget (${policy.max_calls_per_session}) exceeded." }
+    }
+
+    // 2. Deny-first tool blocklist
+    if list_contains(policy.denied_tools, tool_name) {
+        st.calls_denied += 1
+        return .Deny { rule: "denied_tool", reason: "Tool `${tool_name}` is explicitly denied by policy." }
+    }
+
+    // 3. Explicit tool allowlist (when configured)
+    if !policy.allowed_tools.is_empty() && !list_contains(policy.allowed_tools, tool_name) {
+        st.calls_denied += 1
+        return .Deny { rule: "tool_not_allowlisted", reason: "Tool `${tool_name}` is not in the policy allowlist." }
+    }
+
+    // 4. Inspect JSON arguments for path jail, sensitive files, and shell injection
+    let cur = std.json.Cursor.new(args_json)
+    let arg_check: PolicyVerdict = try {
+        let found_verdict: PolicyVerdict = .Allow
+        if cur.kind()? == .Object {
+            let iter = cur
+            while iter.next_field()? is .Some(f) {
+                let kb = std.bytes.Bytes.with_capacity(f.key_raw.len())
+                kb.push_bytes(f.key_raw)
+                let key = ascii_lower(kb.to_str() ?? "")
+
+                if f.value.kind()? == .Str {
+                    let val = f.value.as_str()?
+
+                    // Path arguments (`path`, `file`, `filepath`, `dir`, `directory`, `target_path`)
+                    let is_path_key = key == "path"
+                        || key == "file"
+                        || key == "filepath"
+                        || key == "file_path"
+                        || key == "dir"
+                        || key == "directory"
+                        || key == "target_path"
+                        || key == "cwd"
+                    if is_path_key {
+                        if policy.protect_sensitive_files && path_is_sensitive(val) {
+                            found_verdict = .Deny { rule: "sensitive_file", reason: "Access to sensitive credential file `${val}` is blocked." }
+                            break
+                        }
+                        if !policy.allowed_roots.is_empty() {
+                            let inside = for ri in 0..policy.allowed_roots.len() {
+                                if path_is_jailed(policy.allowed_roots[ri], val) { break true }
+                            } else {
+                                false
+                            }
+                            if !inside {
+                                found_verdict = .Deny { rule: "path_jail_escape", reason: "Path `${val}` escapes configured workspace roots." }
+                                break
+                            }
+                        }
+                    }
+
+                    // Shell / command arguments (`command`, `cmd`, `commandline`, `shell`, `script`)
+                    let is_cmd_key = key == "command"
+                        || key == "cmd"
+                        || key == "commandline"
+                        || key == "command_line"
+                        || key == "script"
+                    if is_cmd_key && policy.block_shell_injection {
+                        if command_is_dangerous(val) is .Some(pat) {
+                            found_verdict = .Deny { rule: "shell_injection", reason: "Blocked dangerous shell pattern `${pat}` in `${key}`." }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        found_verdict
+    } catch {
+        std.json.Bad { .. } => .Deny { rule: "invalid_args_json", reason: "Malformed JSON tool arguments." }
+    }
+
+    match arg_check {
+        .Allow => {
+            st.calls_allowed += 1
+            .Allow
+        }
+        .Deny { rule, reason } => {
+            st.calls_denied += 1
+            .Deny { rule, reason }
+        }
+    }
+}

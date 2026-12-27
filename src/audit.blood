@@ -1,0 +1,155 @@
+namespace cagemcp.audit
+
+// Tamper-Evident BLAKE3-256 Hash-Chained Audit Log for MCP Tool Calls.
+// Every decision (`ALLOW` / `DENY` / `REDACT`) chains cryptographically onto `prev_hash`,
+// so deleting, reordering, or altering even 1 single bit of any historical record breaks verification!
+
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub seq: u64
+    pub tool_name: str
+    pub verdict: str
+    pub rule: str
+    pub args_hash: str
+    pub prev_hash: str
+    pub entry_hash: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct AuditVerifyResult {
+    pub valid: bool
+    pub entries_checked: u64
+    pub broken_at_seq: Option<u64>
+}
+
+pub struct AuditLog {
+    pub entries: Vec<AuditEntry>
+    pub head_hash: str
+}
+
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex_chars: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_chars[(b >> 4).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0f).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    hex_encode_32(std.hash.blake3(bytes))
+}
+
+pub fn genesis_hash() -> str {
+    blake3_hex(b"cagemcp:audit:genesis:v1")
+}
+
+@derive(Eq, Show)
+pub struct AuditRecordInput {
+    pub tool_name: str
+    pub verdict: str
+    pub rule: str
+    pub args_json: str
+}
+
+pub fn compute_entry_hash(e: AuditEntry) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b"cagemcp:audit:v1:")
+    let sb = std.bytes.Bytes.with_capacity(8)
+    sb.push_u64_le(e.seq)
+    h.update(sb.view_of())
+    h.update(b"|")
+    h.update(e.prev_hash)
+    h.update(b"|")
+    h.update(e.tool_name)
+    h.update(b"|")
+    h.update(e.verdict)
+    h.update(b"|")
+    h.update(e.rule)
+    h.update(b"|")
+    h.update(e.args_hash)
+    hex_encode_32(h.finish())
+}
+
+pub fn AuditLog.new() -> AuditLog {
+    AuditLog {
+        entries: []
+        head_hash: genesis_hash()
+    }
+}
+
+/// Append a new tool-call decision to the BLAKE3 hash chain and return the sealed entry hash.
+pub fn AuditLog.record(mut log: AuditLog, input: AuditRecordInput) -> str {
+    let seq = log.entries.len()
+    let args_hash = blake3_hex(input.args_json)
+    let prev_hash = log.head_hash.clone()
+    let draft = AuditEntry {
+        seq
+        tool_name: input.tool_name.clone()
+        verdict: input.verdict.clone()
+        rule: input.rule.clone()
+        args_hash
+        prev_hash
+        entry_hash: ""
+    }
+    let entry_hash = compute_entry_hash(draft)
+    log.entries.push(AuditEntry {
+        seq: draft.seq
+        tool_name: draft.tool_name
+        verdict: draft.verdict
+        rule: draft.rule
+        args_hash: draft.args_hash
+        prev_hash: draft.prev_hash
+        entry_hash: entry_hash.clone()
+    })
+    log.head_hash = entry_hash.clone()
+    entry_hash
+}
+
+/// Cryptographically verify every link in an audit entry sequence from genesis forward.
+pub fn verify_audit_chain(entries: [AuditEntry]) -> AuditVerifyResult {
+    let expected_prev = genesis_hash()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.seq != i || e.prev_hash != expected_prev {
+            return AuditVerifyResult { valid: false, entries_checked: i, broken_at_seq: .Some(i) }
+        }
+        let recomputed = compute_entry_hash(e)
+        if recomputed != e.entry_hash {
+            return AuditVerifyResult { valid: false, entries_checked: i, broken_at_seq: .Some(i) }
+        }
+        expected_prev = e.entry_hash.clone()
+    }
+    AuditVerifyResult { valid: true, entries_checked: entries.len(), broken_at_seq: .None }
+}
+
+pub fn AuditLog.to_json(log: AuditLog) -> str {
+    let ver = verify_audit_chain(log.entries)
+    let out = std.bytes.Bytes.with_capacity(256 + log.entries.len() * 160)
+    out.push_str("{\"chain_valid\":")
+    if ver.valid { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"count\":")
+    out.push_u64(log.entries.len())
+    out.push_str(",\"head_hash\":")
+    cagemcp.redact.push_json_str(mut out, log.head_hash)
+    out.push_str(",\"entries\":[")
+    for i in 0..log.entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let e = log.entries[i]
+        out.push_str("{\"seq\":")
+        out.push_u64(e.seq)
+        out.push_str(",\"tool\":")
+        cagemcp.redact.push_json_str(mut out, e.tool_name)
+        out.push_str(",\"verdict\":")
+        cagemcp.redact.push_json_str(mut out, e.verdict)
+        out.push_str(",\"rule\":")
+        cagemcp.redact.push_json_str(mut out, e.rule)
+        out.push_str(",\"entry_hash\":")
+        cagemcp.redact.push_json_str(mut out, e.entry_hash)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

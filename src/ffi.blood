@@ -1,0 +1,53 @@
+namespace cagemcp.ffi
+
+// Zero-`std.Unsafe` C-ABI Exports for embedding CageMCP in Python, Rust, C++, Go, or Node.js!
+
+@export("cagemcp_version_abi")
+pub fn cagemcp_version_abi() -> u32 {
+    100
+}
+
+@export("cagemcp_redact_secrets")
+pub fn cagemcp_redact_secrets(input_utf8: [u8], mut out_utf8: [u8]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(input_utf8.len())
+    buf.push_bytes(input_utf8)
+    let s = buf.to_str() ?? ""
+    let rep = cagemcp.redact.redact_secrets(s)
+    let raw = std.bytes.of_str(rep.redacted_text)
+    let n = std.num.min(raw.len(), out_utf8.len())
+    for i in 0..n {
+        out_utf8[i] = raw.view_of()[i]
+    }
+    n
+}
+
+@export("cagemcp_path_is_jailed")
+pub fn cagemcp_path_is_jailed(root_utf8: [u8], candidate_utf8: [u8]) -> u32 {
+    let rb = std.bytes.Bytes.with_capacity(root_utf8.len())
+    rb.push_bytes(root_utf8)
+    let cb = std.bytes.Bytes.with_capacity(candidate_utf8.len())
+    cb.push_bytes(candidate_utf8)
+    if cagemcp.policy.path_is_jailed(rb.to_str() ?? "", cb.to_str() ?? "") { 1 } else { 0 }
+}
+
+@export("cagemcp_path_is_sensitive")
+pub fn cagemcp_path_is_sensitive(path_utf8: [u8]) -> u32 {
+    let pb = std.bytes.Bytes.with_capacity(path_utf8.len())
+    pb.push_bytes(path_utf8)
+    if cagemcp.policy.path_is_sensitive(pb.to_str() ?? "") { 1 } else { 0 }
+}
+
+@export("cagemcp_has_prompt_injection")
+pub fn cagemcp_has_prompt_injection(text_utf8: [u8]) -> u32 {
+    let tb = std.bytes.Bytes.with_capacity(text_utf8.len())
+    tb.push_bytes(text_utf8)
+    let hits = cagemcp.redact.detect_prompt_injection(tb.to_str() ?? "")
+    if hits.is_empty() { 0 } else { 1 }
+}
+
+@export("cagemcp_command_is_dangerous")
+pub fn cagemcp_command_is_dangerous(cmd_utf8: [u8]) -> u32 {
+    let cb = std.bytes.Bytes.with_capacity(cmd_utf8.len())
+    cb.push_bytes(cmd_utf8)
+    if cagemcp.policy.command_is_dangerous(cb.to_str() ?? "") is .Some(_) { 1 } else { 0 }
+}

@@ -1,0 +1,15 @@
+Package {
+    name: "cagemcp"
+    version: "0.1.0"
+    entry: "cagemcp.cli.main"
+    ffi: Ffi { symbols: ["cagemcp_*"] }
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    windows: Windows {
+        product: "CageMCP"
+        description: "Capability-Verified MCP Tool Firewall, Secret Redactor & Tamper-Evident BLAKE3 Audit Proxy (Native Blood)"
+        company: "arm00pv"
+        copyright: "Apache-2.0"
+    }
+}

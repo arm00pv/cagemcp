@@ -1,0 +1,12 @@
+dist/
+.blood/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.so
+*.dylib
+*.caudit
